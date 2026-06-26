@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Debug — Active Tracking</title>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    /* ── Base ──────────────────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:       #0d1117;
+      --surface:  #161b22;
+      --border:   #30363d;
+      --text:     #c9d1d9;
+      --muted:    #8b949e;
+      --accent:   #58a6ff;
+      --green:    #3fb950;
+      --yellow:   #d29922;
+      --red:      #f85149;
+      --cyan:     #79c0ff;
+      --purple:   #bc8cff;
+      --orange:   #ffa657;
+    }
+
+    html, body { height: 100%; overflow: hidden; font-family: "Segoe UI", system-ui, sans-serif; font-size: 13px; background: var(--bg); color: var(--text); }
+
+    /* ── Layout ────────────────────────────────────────────────── */
+    #app { display: flex; flex-direction: column; height: 100vh; }
+
+    /* ── Header ────────────────────────────────────────────────── */
+    header {
+      display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    header h1 { font-size: 15px; font-weight: 600; color: var(--text); }
+    header h1 span { color: var(--accent); }
+
+    .stat-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 12px;
+      background: var(--bg); border: 1px solid var(--border);
+      font-size: 11px; color: var(--muted);
+    }
+    .stat-badge b { color: var(--text); }
+
+    #ws-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--yellow); flex-shrink: 0;
+      transition: background .3s;
+    }
+    #ws-dot.live   { background: var(--green); }
+    #ws-dot.dead   { background: var(--red); }
+
+    header .spacer { flex: 1; }
+
+    .btn {
+      padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); cursor: pointer; font-size: 12px;
+      transition: background .15s;
+    }
+    .btn:hover { background: var(--border); }
+    .btn.active { background: var(--accent); border-color: var(--accent); color: #000; }
+
+    /* ── Main panels ───────────────────────────────────────────── */
+    #panels { display: flex; flex: 1; overflow: hidden; }
+
+    /* ── Log panel ─────────────────────────────────────────────── */
+    #log-panel {
+      display: flex; flex-direction: column;
+      width: 55%; border-right: 1px solid var(--border);
+      min-width: 300px;
+    }
+    #log-toolbar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 10px; border-bottom: 1px solid var(--border);
+      background: var(--surface); flex-shrink: 0;
+    }
+    #log-toolbar label { font-size: 11px; color: var(--muted); }
+    #log-toolbar select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 4px; padding: 2px 6px; font-size: 12px;
+    }
+    #log-count { font-size: 11px; color: var(--muted); margin-left: auto; }
+
+    #log-stream {
+      flex: 1; overflow-y: auto; padding: 4px 0;
+      font-family: "Cascadia Code", "Fira Code", "Consolas", monospace;
+      font-size: 12px; line-height: 1.6;
+    }
+    #log-stream::-webkit-scrollbar { width: 6px; }
+    #log-stream::-webkit-scrollbar-track { background: transparent; }
+    #log-stream::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+    .log-row {
+      display: flex; gap: 8px; padding: 1px 10px;
+      border-bottom: 1px solid transparent;
+      transition: background .1s;
+    }
+    .log-row:hover { background: var(--surface); }
+
+    .log-time { color: var(--muted); flex-shrink: 0; user-select: none; }
+    .log-level {
+      flex-shrink: 0; width: 7ch; text-align: center;
+      border-radius: 3px; padding: 0 3px; font-weight: 600; font-size: 10px;
+      line-height: 1.8;
+    }
+    .log-msg { white-space: pre-wrap; word-break: break-all; flex: 1; }
+
+    /* level colours */
+    .lvl-DEBUG   { background: #21262d; color: var(--muted); }
+    .lvl-INFO    { background: #1f3a5f; color: var(--cyan); }
+    .lvl-WARNING { background: #3d2a00; color: var(--yellow); }
+    .lvl-ERROR   { background: #3d1a1a; color: var(--red); }
+    .lvl-CRITICAL{ background: #5c0000; color: #ff9999; }
+
+    /* highlight keywords */
+    .kw-switch  { color: var(--green);  font-weight: 600; }
+    .kw-expire  { color: var(--orange); font-weight: 600; }
+    .kw-error   { color: var(--red);    font-weight: 600; }
+
+    /* ── State panel ───────────────────────────────────────────── */
+    #state-panel {
+      display: flex; flex-direction: column;
+      flex: 1; min-width: 0;
+    }
+    #state-toolbar {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 10px; border-bottom: 1px solid var(--border);
+      background: var(--surface); flex-shrink: 0;
+    }
+    #state-toolbar label { font-size: 11px; color: var(--muted); }
+
+    #state-scroll { flex: 1; overflow-y: auto; padding: 8px; }
+    #state-scroll::-webkit-scrollbar { width: 6px; }
+    #state-scroll::-webkit-scrollbar-track { background: transparent; }
+    #state-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+    #sys-stats {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      padding-bottom: 8px; border-bottom: 1px solid var(--border); margin-bottom: 8px;
+    }
+
+    /* ── Device card ────────────────────────────────────────────── */
+    .dev-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 8px; margin-bottom: 8px; overflow: hidden;
+    }
+    .dev-header {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 10px; cursor: pointer;
+      border-bottom: 1px solid var(--border);
+    }
+    .dev-header:hover { background: #1c2128; }
+
+    .dev-name  { font-weight: 600; font-size: 13px; }
+    .dev-mac   { font-size: 10px; color: var(--muted); font-family: monospace; }
+    .room-tag  {
+      margin-left: auto; padding: 2px 8px; border-radius: 10px;
+      font-size: 11px; font-weight: 600;
+    }
+    .room-tag.assigned { background: #1f3a1f; color: var(--green); }
+    .room-tag.hold     { background: #3d2a00; color: var(--yellow); }
+    .room-tag.unknown  { background: #21262d; color: var(--muted); }
+
+    .candidate-badge {
+      font-size: 10px; color: var(--orange);
+      background: #3d2a00; padding: 1px 6px; border-radius: 8px;
+    }
+
+    .dev-body { padding: 8px 10px; }
+
+    .dev-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: 11px; color: var(--muted); }
+    .dev-meta span b { color: var(--text); }
+
+    /* sensor table */
+    .sensor-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    .sensor-table th {
+      text-align: left; color: var(--muted); padding: 2px 6px;
+      border-bottom: 1px solid var(--border); font-weight: 500;
+    }
+    .sensor-table td { padding: 3px 6px; border-bottom: 1px solid #21262d; }
+    .sensor-table tr:last-child td { border-bottom: none; }
+    .sensor-table tr.best-row td { background: #1a2a1a; }
+
+    .badge-active   { background: #1f3a1f; color: var(--green);  padding: 1px 5px; border-radius: 6px; }
+    .badge-stale    { background: #21262d; color: var(--muted);  padding: 1px 5px; border-radius: 6px; }
+    .badge-inactive { background: #21262d; color: var(--muted);  padding: 1px 5px; border-radius: 6px; }
+
+    /* empty state */
+    #no-devices { text-align: center; color: var(--muted); padding: 40px; font-size: 14px; }
+  </style>
+</head>
+<body>
+<div id="app">
+
+  <!-- ── Header ────────────────────────────────────────────────────────── -->
+  <header>
+    <div id="ws-dot"></div>
+    <h1>Active Tracking — <span>Debug</span></h1>
+
+    <div class="stat-badge">Tracked <b id="hdr-tracked">–</b></div>
+    <div class="stat-badge">Active <b id="hdr-active">–</b></div>
+    <div class="stat-badge">Eval <b id="hdr-eval">{{ eval_interval_ms }} ms</b></div>
+    <div class="stat-badge">Cycle <b id="hdr-cycle">– ms</b></div>
+
+    <div class="spacer"></div>
+    <a href="/" style="font-size:11px;color:var(--muted);text-decoration:none;">← Dashboard</a>
+  </header>
+
+  <!-- ── Panels ─────────────────────────────────────────────────────────── -->
+  <div id="panels">
+
+    <!-- ── Log stream ──────────────────────────────────────────────────── -->
+    <div id="log-panel">
+      <div id="log-toolbar">
+        <span style="font-size:11px;font-weight:600;color:var(--text);">Live Log</span>
+        <label>Level:
+          <select id="lvl-filter" onchange="applyFilter()">
+            <option value="0">ALL</option>
+            <option value="10">DEBUG</option>
+            <option value="20" selected>INFO</option>
+            <option value="30">WARNING</option>
+            <option value="40">ERROR</option>
+          </select>
+        </label>
+        <button class="btn" id="pause-btn" onclick="togglePause()">⏸ Pause</button>
+        <button class="btn" onclick="clearLog()">Clear</button>
+        <span id="log-count">0 entries</span>
+      </div>
+      <div id="log-stream"></div>
+    </div>
+
+    <!-- ── Device state ────────────────────────────────────────────────── -->
+    <div id="state-panel">
+      <div id="state-toolbar">
+        <span style="font-size:11px;font-weight:600;color:var(--text);">Device State</span>
+        <span id="refresh-timer" style="font-size:11px;color:var(--muted);margin-left:auto;"></span>
+      </div>
+      <div id="state-scroll">
+        <div id="sys-stats"></div>
+        <div id="device-list"><div id="no-devices">No tracked devices yet.</div></div>
+      </div>
+    </div>
+
+  </div><!-- /panels -->
+</div><!-- /app -->
+
+<script>
+/* ──────────────────────────────────────────────────────────────────────────
+   Log stream
+   ────────────────────────────────────────────────────────────────────────── */
+const MAX_LOG_ENTRIES = 600;
+const LEVEL_NUM = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
+
+let logEntries   = [];   // { level, levelNum, time, name, message }
+let paused       = false;
+let minLevelNum  = 20;   // INFO default
+let logCount     = 0;
+
+const logStream  = document.getElementById("log-stream");
+const logCountEl = document.getElementById("log-count");
+const pauseBtn   = document.getElementById("pause-btn");
+
+function togglePause() {
+  paused = !paused;
+  pauseBtn.textContent = paused ? "▶ Resume" : "⏸ Pause";
+  pauseBtn.classList.toggle("active", paused);
+  if (!paused) renderLog();
+}
+
+function clearLog() {
+  logEntries = [];
+  logCount   = 0;
+  logStream.innerHTML = "";
+  logCountEl.textContent = "0 entries";
+}
+
+function applyFilter() {
+  minLevelNum = parseInt(document.getElementById("lvl-filter").value);
+  renderLog();
+}
+
+function renderLog() {
+  const frag = document.createDocumentFragment();
+  for (const e of logEntries) {
+    if (e.levelNum < minLevelNum) continue;
+    frag.appendChild(buildRow(e));
+  }
+  logStream.innerHTML = "";
+  logStream.appendChild(frag);
+  if (!paused) logStream.scrollTop = logStream.scrollHeight;
+}
+
+function buildRow(e) {
+  const row = document.createElement("div");
+  row.className = "log-row";
+
+  const t = document.createElement("span");
+  t.className = "log-time";
+  t.textContent = e.time;
+
+  const lv = document.createElement("span");
+  lv.className = `log-level lvl-${e.level}`;
+  lv.textContent = e.level.substring(0, 4);
+
+  const msg = document.createElement("span");
+  msg.className = "log-msg";
+  msg.innerHTML = highlight(escapeHtml(e.message));
+
+  row.appendChild(t);
+  row.appendChild(lv);
+  row.appendChild(msg);
+  return row;
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function highlight(s) {
+  s = s.replace(/(SWITCH|switched|→)/g, '<span class="kw-switch">$1</span>');
+  s = s.replace(/(EXPIRED|expired|device_left)/g, '<span class="kw-expire">$1</span>');
+  s = s.replace(/(ERROR|error|failed|exception)/gi, '<span class="kw-error">$1</span>');
+  return s;
+}
+
+function appendEntry(e) {
+  logEntries.push(e);
+  if (logEntries.length > MAX_LOG_ENTRIES) logEntries.shift();
+  logCountEl.textContent = `${++logCount} entries`;
+
+  if (paused || e.levelNum < minLevelNum) return;
+
+  // Enforce DOM cap
+  while (logStream.children.length >= MAX_LOG_ENTRIES) {
+    logStream.removeChild(logStream.firstChild);
+  }
+  const row = buildRow(e);
+  logStream.appendChild(row);
+  logStream.scrollTop = logStream.scrollHeight;
+}
+
+
+/* ──────────────────────────────────────────────────────────────────────────
+   Socket.IO — /debug namespace
+   ────────────────────────────────────────────────────────────────────────── */
+const socket = io("/debug");
+const wsDot  = document.getElementById("ws-dot");
+
+socket.on("connect", () => {
+  wsDot.className = "live";
+});
+socket.on("disconnect", () => {
+  wsDot.className = "dead";
+});
+socket.on("connect_error", () => {
+  wsDot.className = "dead";
+});
+
+socket.on("log_entry", (data) => {
+  appendEntry({
+    level:    data.level,
+    levelNum: LEVEL_NUM[data.level] ?? 0,
+    time:     data.time,
+    name:     data.name,
+    message:  data.message,
+  });
+});
+
+
+/* ──────────────────────────────────────────────────────────────────────────
+   Device state panel — polled every 500 ms
+   ────────────────────────────────────────────────────────────────────────── */
+const sysStatsEl   = document.getElementById("sys-stats");
+const deviceListEl = document.getElementById("device-list");
+const noDevicesEl  = document.getElementById("no-devices");
+const refreshTimer = document.getElementById("refresh-timer");
+
+let nextRefresh = Date.now();
+
+async function fetchState() {
+  try {
+    const res  = await fetch("/debug/state");
+    if (!res.ok) return;
+    const data = await res.json();
+    renderState(data);
+  } catch (_) { /* network hiccup — skip */ }
+  nextRefresh = Date.now() + 500;
+}
+
+function renderState(data) {
+  // ── system stats ──
+  document.getElementById("hdr-tracked").textContent = data.tracked_count;
+  document.getElementById("hdr-active").textContent  = data.active_count;
+  document.getElementById("hdr-cycle").textContent   = data.last_eval_ms.toFixed(1) + " ms";
+
+  sysStatsEl.innerHTML = `
+    <div class="stat-badge">Known devices <b>${data.known_count}</b></div>
+    <div class="stat-badge">Tracked <b>${data.tracked_count}</b></div>
+    <div class="stat-badge">Active (assigned) <b>${data.active_count}</b></div>
+    <div class="stat-badge">Eval interval <b>${data.eval_interval_ms} ms</b></div>
+    <div class="stat-badge">Last cycle <b>${data.last_eval_ms.toFixed(1)} ms</b></div>
+  `;
+
+  // ── devices ──
+  if (!data.devices.length) {
+    deviceListEl.innerHTML = '<div id="no-devices">No tracked devices yet.</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const dev of data.devices) {
+    frag.appendChild(buildDevCard(dev));
+  }
+  deviceListEl.innerHTML = "";
+  deviceListEl.appendChild(frag);
+}
+
+function buildDevCard(dev) {
+  const card = document.createElement("div");
+  card.className = "dev-card";
+
+  // determine best sensor room by highest EMA
+  let bestRoom = null, bestEma = -Infinity;
+  for (const [room, s] of Object.entries(dev.sensors || {})) {
+    if (s.is_active && s.ema !== null && s.ema > bestEma) {
+      bestEma  = s.ema;
+      bestRoom = room;
+    }
+  }
+
+  // ── header ──
+  const header = document.createElement("div");
+  header.className = "dev-header";
+  header.innerHTML = `
+    <div>
+      <div class="dev-name">${escapeHtml(dev.name || "Unknown")}</div>
+      <div class="dev-mac">${escapeHtml(dev.mac)}</div>
+    </div>
+    ${dev.candidate_room ? `<span class="candidate-badge">→ ${escapeHtml(dev.candidate_room)} ${dev.candidate_since_ago !== null ? "("+dev.candidate_since_ago.toFixed(1)+"s)" : ""}</span>` : ""}
+    <span class="room-tag ${dev.current_room ? "assigned" : "unknown"}">
+      ${dev.current_room ? escapeHtml(roomLabel(dev.current_room)) : "Unassigned"}
+    </span>
+  `;
+  // toggle body visibility on click
+  header.addEventListener("click", () => {
+    const body = card.querySelector(".dev-body");
+    body.style.display = body.style.display === "none" ? "" : "none";
+  });
+
+  // ── body ──
+  const body = document.createElement("div");
+  body.className = "dev-body";
+
+  // meta row
+  const meta = document.createElement("div");
+  meta.className = "dev-meta";
+  meta.innerHTML = `
+    <span>Switches: <b>${dev.switch_count}</b></span>
+    <span>Last seen: <b>${dev.last_seen_ago !== null ? dev.last_seen_ago.toFixed(1) + "s ago" : "never"}</b></span>
+    ${dev.last_switch_ago !== null ? `<span>Last switch: <b>${fmtAge(dev.last_switch_ago)}</b></span>` : ""}
+    ${dev.first_seen_ago !== null ? `<span>First seen: <b>${fmtAge(dev.first_seen_ago)}</b></span>` : ""}
+  `;
+  body.appendChild(meta);
+
+  // sensor table
+  const tbl = document.createElement("table");
+  tbl.className = "sensor-table";
+  tbl.innerHTML = `
+    <thead>
+      <tr>
+        <th>Sensor</th>
+        <th>EMA (dBm)</th>
+        <th>Fresh</th>
+        <th>Pkt age</th>
+        <th>Status</th>
+      </tr>
+    </thead>
+  `;
+  const tbody = document.createElement("tbody");
+  for (const [room, s] of Object.entries(dev.sensors || {}).sort((a,b)=>(b[1].ema??-999)-(a[1].ema??-999))) {
+    const tr = document.createElement("tr");
+    if (room === bestRoom) tr.className = "best-row";
+    tr.innerHTML = `
+      <td>${escapeHtml(roomLabel(room))}</td>
+      <td><b>${s.ema !== null ? s.ema.toFixed(1) : "—"}</b></td>
+      <td>${s.fresh_count}</td>
+      <td>${s.last_packet_ago.toFixed(1)}s</td>
+      <td><span class="${s.is_active ? "badge-active" : "badge-stale"}">${s.is_active ? "active" : "stale"}</span></td>
+    `;
+    tbody.appendChild(tr);
+  }
+  tbl.appendChild(tbody);
+  body.appendChild(tbl);
+
+  card.appendChild(header);
+  card.appendChild(body);
+  return card;
+}
+
+function roomLabel(key) {
+  const labels = {
+    {% for key, label in rooms.items() %}
+    "{{ key }}": "{{ label }}",
+    {% endfor %}
+  };
+  return labels[key] || key;
+}
+
+function fmtAge(secs) {
+  if (secs < 60)  return secs.toFixed(0) + "s ago";
+  if (secs < 3600) return Math.floor(secs/60) + "m ago";
+  return Math.floor(secs/3600) + "h ago";
+}
+
+/* ── refresh countdown ── */
+function tickTimer() {
+  const ms = Math.max(0, nextRefresh - Date.now());
+  refreshTimer.textContent = `Next refresh in ${(ms/1000).toFixed(1)}s`;
+}
+
+/* ── boot ── */
+fetchState();
+setInterval(fetchState, 500);
+setInterval(tickTimer, 100);
+</script>
+</body>
+</html>

@@ -4,89 +4,164 @@
   <meta charset="UTF-8" />
   <title>Live Indoor Tracking</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="/socket.io/socket.io.js"></script>
 
   <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
     body {
-      margin: 0;
       font-family: Arial, sans-serif;
       background: #0f172a;
       color: #e5e7eb;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
     }
 
+    /* ── Header ────────────────────────────────────────────────────────── */
     header {
-      padding: 15px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
       background: #111827;
       border-bottom: 1px solid #374151;
+      flex-shrink: 0;
     }
 
-    h1 {
-      margin: 0;
-      font-size: 20px;
+    header h1 { font-size: 20px; }
+
+    .status {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: #9ca3af;
     }
 
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #6b7280;
+      transition: background 0.4s;
+      flex-shrink: 0;
+    }
+    .status-dot.live      { background: #22c55e; }
+    .status-dot.degraded  { background: #f59e0b; }
+
+    /* ── Map grid ──────────────────────────────────────────────────────── */
     .map {
       display: flex;
-      gap: 20px;
-      padding: 20px;
-      height: calc(100vh - 80px);
+      gap: 16px;
+      padding: 16px;
+      flex: 1;
+      min-height: 0;
     }
 
     .room {
       flex: 1;
       background: #1f2937;
-      border-radius: 16px;
-      padding: 15px;
+      border-radius: 14px;
+      padding: 14px;
       display: flex;
       flex-direction: column;
+      min-width: 0;
     }
 
-    .room h2 {
-      margin-bottom: 10px;
-      font-size: 16px;
+    .room-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
     }
 
+    .room-name { font-size: 15px; font-weight: bold; }
+
+    .room-count {
+      font-size: 11px;
+      background: #374151;
+      color: #9ca3af;
+      border-radius: 999px;
+      padding: 2px 8px;
+      min-width: 22px;
+      text-align: center;
+      transition: background 0.3s, color 0.3s;
+    }
+    .room-count.occupied {
+      background: #1e3a5f;
+      color: #93c5fd;
+    }
+
+    /* ── Device cards ──────────────────────────────────────────────────── */
     .devices {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
       overflow-y: auto;
+      flex: 1;
     }
 
     .device {
       background: #111827;
       border-radius: 10px;
-      padding: 10px;
-      border: 1px solid #4b5563;
-      transition: all 0.3s ease;
+      padding: 10px 12px;
+      border: 1px solid #374151;
+      /*
+        Transition targets opacity and border-color only.
+        The card element is reused across renders (keyed by MAC),
+        so these transitions fire when the card's live/stale class changes.
+      */
+      transition: opacity 0.35s ease, border-color 0.35s ease;
     }
 
-    .device.fade {
-      opacity: 0.45;
-    }
+    .device.live  { border-color: #4b5563; opacity: 1; }
+    .device.stale { border-color: #1f2937; opacity: 0.42; }
 
-    .name {
-      font-size: 15px;
+    /* Entry animation: new cards slide in from the top */
+    @keyframes card-enter {
+      from { opacity: 0; transform: translateY(-6px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    .device.entering { animation: card-enter 0.25s ease forwards; }
+
+    .device-name {
+      font-size: 14px;
       font-weight: bold;
-      color: #f8fafc;
+      color: #f1f5f9;
+      display: flex;
+      align-items: center;
+      gap: 6px;
     }
 
-    .mac {
-      font-size: 12px;
+    .badge-live {
+      font-size: 9px;
+      background: #14532d;
+      color: #4ade80;
+      border-radius: 999px;
+      padding: 1px 6px;
+      letter-spacing: 0.05em;
+    }
+
+    .device-mac {
+      font-size: 11px;
       font-weight: bold;
+      color: #60a5fa;
+      margin-top: 3px;
       word-break: break-all;
-      color: #93c5fd;
-      margin-top: 4px;
     }
 
-    .meta {
-      font-size: 12px;
-      color: #cbd5e1;
+    .device-meta {
+      font-size: 11px;
+      color: #94a3b8;
       margin-top: 5px;
+      line-height: 1.55;
     }
 
-    .empty {
-      color: #6b7280;
+    .empty-label {
       font-size: 13px;
+      color: #4b5563;
+      padding-top: 4px;
     }
   </style>
 </head>
@@ -95,101 +170,278 @@
 
 <header>
   <h1>Live Indoor Tracking Map</h1>
+  <div class="status">
+    <div class="status-dot" id="dot"></div>
+    <span id="status-text">Connecting…</span>
+  </div>
 </header>
 
 <div class="map" id="map"></div>
 
 <script>
-const rooms = {
-  living_room: "Living Room",
-  bedroom: "Bedroom",
-  joes_room: "Joe's Room"
+// ────────────────────────────────────────────────────────────────────────────
+// Room definitions  (injected by Jinja2 at render time – do not hard-code)
+// ────────────────────────────────────────────────────────────────────────────
+const ROOMS = {
+  {% for key, label in rooms.items() %}
+  {{ key }}: "{{ label }}",
+  {% endfor %}
 };
 
-function render(devices) {
-  const map = document.getElementById("map");
-  map.innerHTML = "";
+// ────────────────────────────────────────────────────────────────────────────
+// Client-side state
+// ────────────────────────────────────────────────────────────────────────────
+const deviceMap     = {};   // mac → device object (latest from server)
+const deviceRoomMap = {};   // mac → current_room_key  (for diff on device_moved)
+const cardMap       = {};   // mac → DOM element       (keyed re-use, no flicker)
 
-  const grouped = {
-    living_room: [],
-    bedroom: [],
-    joes_room: []
-  };
-
-  devices.forEach(d => {
-    if (grouped[d.current_room_key]) {
-      grouped[d.current_room_key].push(d);
-    }
-  });
-
-  Object.keys(rooms).forEach(roomKey => {
-    const roomDiv = document.createElement("div");
-    roomDiv.className = "room";
-
-    const title = document.createElement("h2");
-    title.textContent = rooms[roomKey];
-    roomDiv.appendChild(title);
-
-    const list = document.createElement("div");
-    list.className = "devices";
-
-    if (grouped[roomKey].length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "No registered devices";
-      list.appendChild(empty);
-    } else {
-      grouped[roomKey].forEach(d => {
-        const card = document.createElement("div");
-        card.className = d.best_rssi === null ? "device fade" : "device";
-
-        const name = document.createElement("div");
-        name.className = "name";
-        name.textContent = d.name || "Unknown";
-
-        const mac = document.createElement("div");
-        mac.className = "mac";
-        mac.textContent = d.mac;
-
-        const meta = document.createElement("div");
-        meta.className = "meta";
-
-        if (d.best_rssi !== null) {
-          meta.innerHTML = `
-            RSSI: ${d.best_rssi}<br>
-            Live
-          `;
-        } else {
-          meta.innerHTML = `
-            Last seen recently<br>
-            (device still assumed in room)
-          `;
-        }
-
-        card.appendChild(name);
-        card.appendChild(mac);
-        card.appendChild(meta);
-        list.appendChild(card);
-      });
-    }
-
-    roomDiv.appendChild(list);
-    map.appendChild(roomDiv);
-  });
+// ────────────────────────────────────────────────────────────────────────────
+// DOM helpers
+// ────────────────────────────────────────────────────────────────────────────
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
-async function update() {
-  try {
-    const res = await fetch("/devices");
-    const data = await res.json();
-    render(data);
-  } catch (err) {
-    console.log("Fetch error", err);
+function setStatus(cls, text) {
+  document.getElementById("dot").className        = "status-dot " + cls;
+  document.getElementById("status-text").textContent = text;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Room initialisation (one-time, at page load)
+// ────────────────────────────────────────────────────────────────────────────
+function initMap() {
+  const map = document.getElementById("map");
+  for (const roomKey of Object.keys(ROOMS)) {
+    const col = document.createElement("div");
+    col.className = "room";
+    col.id        = "room-" + roomKey;
+
+    col.innerHTML = `
+      <div class="room-header">
+        <span class="room-name">${esc(ROOMS[roomKey])}</span>
+        <span class="room-count" id="count-${roomKey}">0</span>
+      </div>
+      <div class="devices" id="devices-${roomKey}"></div>
+    `;
+    map.appendChild(col);
+  }
+}
+initMap();
+
+// ────────────────────────────────────────────────────────────────────────────
+// Card builder  (creates or reuses the DOM node for a device)
+// ────────────────────────────────────────────────────────────────────────────
+function buildCard(device) {
+  const isNew  = !cardMap[device.mac];
+  const isLive = device.best_rssi !== null;
+
+  let card = cardMap[device.mac];
+  if (!card) {
+    card = document.createElement("div");
+    card.dataset.mac = device.mac;
+    cardMap[device.mac] = card;
+  }
+
+  // Class: live / stale; entering (animation) only on creation
+  card.className = "device " + (isLive ? "live" : "stale") + (isNew ? " entering" : "");
+
+  card.innerHTML = `
+    <div class="device-name">
+      ${esc(device.name || "Unknown")}
+      ${isLive ? '<span class="badge-live">LIVE</span>' : ""}
+    </div>
+    <div class="device-mac">${esc(device.mac)}</div>
+    <div class="device-meta">
+      ${isLive
+        ? `RSSI: ${device.best_rssi} dBm &nbsp;|&nbsp; Conf: ${device.confidence} dB`
+        : "Signal lost – held in last room"}
+    </div>
+  `;
+
+  // Remove entering class after animation completes (keeps transition clean)
+  if (isNew) {
+    card.addEventListener("animationend", () => card.classList.remove("entering"), { once: true });
+  }
+
+  return card;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Targeted room render  – only touches affected room divs
+// ────────────────────────────────────────────────────────────────────────────
+function renderRoom(roomKey) {
+  const list  = document.getElementById("devices-" + roomKey);
+  const badge = document.getElementById("count-" + roomKey);
+  if (!list || !badge) return;
+
+  // Devices currently assigned to this room
+  const inRoom = Object.values(deviceMap).filter(d => d.current_room_key === roomKey);
+
+  // Update count badge
+  badge.textContent = inRoom.length;
+  badge.className   = "room-count" + (inRoom.length > 0 ? " occupied" : "");
+
+  // --- Keyed reconciliation ---
+  // 1. Remove cards that no longer belong to this room
+  const existingCards = Array.from(list.children);
+  for (const el of existingCards) {
+    const mac = el.dataset.mac;
+    if (!mac) continue;
+    const d = deviceMap[mac];
+    if (!d || d.current_room_key !== roomKey) {
+      // Fade-out then detach
+      el.style.transition = "opacity 0.2s";
+      el.style.opacity    = "0";
+      setTimeout(() => { if (el.parentNode === list) list.removeChild(el); }, 220);
+    }
+  }
+
+  if (inRoom.length === 0) {
+    // Show placeholder only if list will be empty after removal animation
+    if (!list.querySelector(".empty-label")) {
+      const ph = document.createElement("div");
+      ph.className = "empty-label";
+      ph.textContent = "No registered devices";
+      list.appendChild(ph);
+    }
+    return;
+  }
+
+  // Remove placeholder if present
+  const ph = list.querySelector(".empty-label");
+  if (ph) list.removeChild(ph);
+
+  // 2. Insert / update cards for devices in this room
+  for (const device of inRoom) {
+    const card = buildCard(device);
+    if (!list.contains(card)) {
+      list.appendChild(card);
+    }
   }
 }
 
-setInterval(update, 1000);
-update();
+function renderAllRooms() {
+  for (const roomKey of Object.keys(ROOMS)) {
+    renderRoom(roomKey);
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Event handlers
+// ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Full state sync – called on connect, reconnect, and every 10 s fallback.
+ * Rebuilds deviceMap / deviceRoomMap and re-renders all rooms.
+ */
+function handleFullSync(devices) {
+  // Clear existing maps
+  for (const k of Object.keys(deviceMap))     delete deviceMap[k];
+  for (const k of Object.keys(deviceRoomMap)) delete deviceRoomMap[k];
+
+  for (const d of devices) {
+    deviceMap[d.mac]     = d;
+    deviceRoomMap[d.mac] = d.current_room_key;
+  }
+  renderAllRooms();
+}
+
+/**
+ * Single-device targeted update – fired by server on every room change.
+ * Only the two affected room columns (old + new) are re-rendered.
+ */
+function handleDeviceMoved(device) {
+  const prevRoom = deviceRoomMap[device.mac] ?? null;
+  const newRoom  = device.current_room_key;
+
+  deviceMap[device.mac]     = device;
+  deviceRoomMap[device.mac] = newRoom;
+
+  // Render old room first (removes the card), then new room (inserts it)
+  if (prevRoom && prevRoom !== newRoom) {
+    renderRoom(prevRoom);
+  }
+  renderRoom(newRoom);
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Socket.IO connection
+// ────────────────────────────────────────────────────────────────────────────
+const socket = io({ transports: ["websocket", "polling"] });
+
+socket.on("connect", () => {
+  setStatus("live", "Live");
+  // Fetch current state on (re)connect – avoids missed events during outage
+  fetchAndSync();
+});
+
+socket.on("disconnect", () => {
+  setStatus("degraded", "Reconnecting…");
+});
+
+socket.on("connect_error", () => {
+  setStatus("degraded", "Connection error – retrying…");
+});
+
+/**
+ * Primary real-time update path.
+ * Payload: { device: { mac, name, current_room_key, current_room, best_rssi, confidence } }
+ * Only the two affected room columns are touched in the DOM.
+ */
+socket.on("device_moved", data => {
+  handleDeviceMoved(data.device);
+});
+
+/**
+ * Device disappeared: hold-timeout expired on the server.
+ * Payload: { mac, previous_room_key }
+ * Removes the card from the old room immediately without waiting for the 10 s REST poll.
+ */
+socket.on("device_left", data => {
+  const { mac, previous_room_key } = data;
+
+  // Remove from all local state
+  delete deviceMap[mac];
+  delete deviceRoomMap[mac];
+
+  // Detach DOM card if it exists
+  const card = cardMap[mac];
+  if (card) {
+    if (card.parentNode) {
+      card.style.transition = "opacity 0.2s";
+      card.style.opacity    = "0";
+      setTimeout(() => { if (card.parentNode) card.parentNode.removeChild(card); }, 220);
+    }
+    delete cardMap[mac];
+  }
+
+  // Re-render the vacated room column
+  if (previous_room_key) renderRoom(previous_room_key);
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// REST fallback  (initial load + periodic reconciliation)
+// ────────────────────────────────────────────────────────────────────────────
+async function fetchAndSync() {
+  try {
+    const res  = await fetch("/devices", { cache: "no-store" });
+    const data = await res.json();
+    handleFullSync(data);
+  } catch (e) {
+    console.warn("REST sync failed:", e);
+  }
+}
+
+// Safety net: reconcile every 10 s in case a WebSocket event was missed
+setInterval(fetchAndSync, 10_000);
+
+// Render empty room columns immediately so the layout is visible before first fetch
+renderAllRooms();
 </script>
 
 </body>

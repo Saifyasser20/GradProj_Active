@@ -4,3 +4,10 @@ __pycache__/
 *.pyo
 *.log
 .env
+
+# Runtime session reports (generated on shutdown)
+session_report.txt
+session_report.json
+
+# Kismet database files
+*.kismet
